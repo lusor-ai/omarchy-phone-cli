@@ -38,7 +38,7 @@ Panel {
   readonly property string homeDir: Quickshell.env("HOME") || ""
   readonly property string cacheDir: (Quickshell.env("XDG_CACHE_HOME") || (root.homeDir + "/.cache")) + "/omarchy"
   readonly property string cachePath: root.cacheDir + "/io.github.lusor-ai.phone-cli.json"
-  readonly property string snapshotPath: root.cacheDir + "/phone-cli-snapshot.txt"
+  readonly property string snapshotPath: Model.resolvePrivateSnapshotPath(Quickshell.env("XDG_RUNTIME_DIR") || "")
   readonly property string picturesDir: Quickshell.env("XDG_PICTURES_DIR") || (root.homeDir + "/Pictures")
 
   function pokeIdle() {
@@ -60,26 +60,22 @@ Panel {
   }
 
   function applyCache(text) {
-    try {
-      var data = JSON.parse(String(text || "{}"))
-      if (!data || typeof data !== "object") return
-      if (typeof data.activeMode === "string") activeMode = Model.normalizeMode(data.activeMode)
-      if (Array.isArray(data.devices)) {
-        devices = data.devices.slice(0, Model.MAX_DEVICES)
-        readyCount = Model.countReady(devices)
-        selectedIndex = Model.clampIndex(selectedIndex, devices.length)
-      }
-      if (typeof data.cliVersion === "string") cliVersion = data.cliVersion
-    } catch (e) {}
+    var data = Model.parseCachePayload(text)
+    if (!data) return
+    if (data.activeMode !== null) activeMode = data.activeMode
+    devices = data.devices
+    readyCount = Model.countReady(devices)
+    selectedIndex = Model.clampIndex(selectedIndex, devices.length)
+    if (data.cliVersion !== null) cliVersion = data.cliVersion
   }
 
   function writeCache() {
     try {
-      cacheFile.setText(JSON.stringify({
-        activeMode: activeMode,
-        devices: devices,
-        cliVersion: cliVersion
-      }))
+      cacheFile.setText(JSON.stringify(Model.serializeCachePayload(
+        activeMode,
+        devices,
+        cliVersion
+      )))
     } catch (e) {}
   }
 
@@ -132,7 +128,16 @@ Panel {
   function toggleLive(device) {
     pokeIdle()
     if (!device) return
-    if (liveProc.running && liveDeviceId === device.id) {
+    if (device.cached !== false) {
+      showStatus("Refreshing devices before running actions...", false)
+      return
+    }
+    var cleanDeviceId = Model.cleanId(device.id)
+    if (!cleanDeviceId) {
+      showStatus("phone live unavailable for " + device.label, true)
+      return
+    }
+    if (liveProc.running && liveDeviceId === cleanDeviceId) {
       liveDeviceId = ""
       liveProc.running = false
       showStatus("Stopped phone live for " + device.label, false)
@@ -144,7 +149,7 @@ Panel {
       return
     }
     if (liveProc.running) liveProc.running = false
-    liveDeviceId = device.id
+    liveDeviceId = cleanDeviceId
     liveProc.targetLabel = device.label
     liveProc.command = argv
     liveProc.running = true
@@ -154,11 +159,16 @@ Panel {
   function runSnapshot(device) {
     pokeIdle()
     if (!device || snapshotProc.running) return
+    if (device.cached !== false) {
+      showStatus("Refreshing devices before running actions...", false)
+      return
+    }
     var argv = Model.buildActionArgv(device, "snapshot", activeMode, "")
     if (!argv) {
       showStatus("Snapshot unavailable for " + device.label, true)
       return
     }
+    snapshotProc.requestMode = activeMode
     snapshotProc.targetLabel = device.label
     snapshotProc.command = argv
     snapshotProc.running = true
@@ -167,6 +177,10 @@ Panel {
   function runAction(device, action) {
     pokeIdle()
     if (!device || actionProc.running) return
+    if (device.cached !== false) {
+      showStatus("Refreshing devices before running actions...", false)
+      return
+    }
     var outPath = ""
     if (action === "screenshot") {
       var stamp = Qt.formatDateTime(new Date(), "yyyyMMdd-hhmmss")
@@ -213,21 +227,45 @@ Panel {
     property bool sawExit: false
     property string requestMode: "local"
     property string collected: ""
-    property bool stdoutDone: false
-    property bool procExited: false
-    property int lastExitCode: -1
+    property int collectedBytes: 0
+    property bool oversized: false
+    property bool timedOut: false
     onRunningChanged: {
       if (running) {
         runId = runId + 1
         sawExit = false
         collected = ""
-        stdoutDone = false
-        procExited = false
-        lastExitCode = -1
+        collectedBytes = 0
+        oversized = false
+        timedOut = false
       } else if (!sawExit) {
         var failedRun = runId
         Qt.callLater(function() {
           if (devicesProc.runId !== failedRun || devicesProc.sawExit || devicesProc.running) return
+          var wasOversized = devicesProc.oversized
+          var wasTimedOut = devicesProc.timedOut
+          devicesProc.collected = ""
+          devicesProc.collectedBytes = 0
+          devicesProc.oversized = false
+          devicesProc.timedOut = false
+          if (wasTimedOut) {
+            if (devicesProc.requestMode !== root.activeMode) return
+            root.cliMissing = false
+            root.devices = []
+            root.readyCount = 0
+            root.listError = "phone devices timed out"
+            root.refreshing = false
+            return
+          }
+          if (wasOversized) {
+            if (devicesProc.requestMode !== root.activeMode) return
+            root.cliMissing = false
+            root.devices = []
+            root.readyCount = 0
+            root.listError = "Output exceeded size limit"
+            root.refreshing = false
+            return
+          }
           root.cliMissing = true
           root.listError = "phone binary not found on PATH"
           root.devices = []
@@ -236,30 +274,55 @@ Panel {
         })
       }
     }
-    stdout: StdioCollector {
-      waitForEnd: true
-      onStreamFinished: {
-        devicesProc.collected = text
-        devicesProc.stdoutDone = true
-        devicesProc.maybeFinish()
+    stdout: SplitParser {
+      splitMarker: ""
+      onRead: function(chunk) {
+        if (devicesProc.oversized || devicesProc.timedOut) return
+        var next = Model.appendBoundedChunk(devicesProc.collected, devicesProc.collectedBytes, chunk, Model.MAX_RESPONSE_BYTES)
+        if (!next.ok) {
+          devicesProc.oversized = true
+          devicesProc.collected = ""
+          devicesProc.collectedBytes = 0
+          devicesProc.running = false
+          return
+        }
+        devicesProc.collected = next.text
+        devicesProc.collectedBytes = next.bytes
       }
     }
     onExited: function(exitCode) {
       devicesProc.sawExit = true
-      devicesProc.lastExitCode = exitCode
-      devicesProc.procExited = true
-      devicesProc.maybeFinish()
-    }
-    function maybeFinish() {
-      if (!procExited) return
-      if (lastExitCode === 0 && !stdoutDone) return
-      if (requestMode !== root.activeMode) {
-        collected = ""
+      var raw = devicesProc.collected
+      var wasOversized = devicesProc.oversized
+      var wasTimedOut = devicesProc.timedOut
+      devicesProc.collected = ""
+      devicesProc.collectedBytes = 0
+      devicesProc.oversized = false
+      devicesProc.timedOut = false
+      if (requestMode !== root.activeMode) return
+      root.cliMissing = false
+      if (wasTimedOut) {
+        root.devices = []
+        root.readyCount = 0
+        root.listError = "phone devices timed out"
+        root.refreshing = false
         return
       }
-      root.cliMissing = false
-      var parsed = Model.parseDevicesJson(collected, requestMode)
-      collected = ""
+      if (wasOversized) {
+        root.devices = []
+        root.readyCount = 0
+        root.listError = "Output exceeded size limit"
+        root.refreshing = false
+        return
+      }
+      if (exitCode !== 0) {
+        root.devices = []
+        root.readyCount = 0
+        root.listError = "phone devices failed (exit " + String(exitCode) + ")"
+        root.refreshing = false
+        return
+      }
+      var parsed = Model.parseDevicesJson(raw, requestMode)
       if (parsed.ok) {
         root.devices = parsed.devices
         root.readyCount = Model.countReady(parsed.devices)
@@ -269,7 +332,7 @@ Panel {
       } else {
         root.devices = []
         root.readyCount = 0
-        root.listError = parsed.error || ("phone devices failed (exit " + String(lastExitCode) + ")")
+        root.listError = parsed.error || "Invalid response from phone-cli"
       }
       root.refreshing = false
     }
@@ -280,40 +343,65 @@ Panel {
     property int runId: 0
     property bool sawExit: false
     property string collected: ""
-    property bool stdoutDone: false
-    property bool procExited: false
+    property int collectedBytes: 0
+    property bool oversized: false
+    property bool timedOut: false
     onRunningChanged: {
       if (running) {
         runId = runId + 1
         sawExit = false
         collected = ""
-        stdoutDone = false
-        procExited = false
+        collectedBytes = 0
+        oversized = false
+        timedOut = false
       } else if (!sawExit) {
         var failedRun = runId
         Qt.callLater(function() {
           if (doctorProc.runId !== failedRun || doctorProc.sawExit || doctorProc.running) return
+          var wasTimedOut = doctorProc.timedOut
+          doctorProc.collected = ""
+          doctorProc.collectedBytes = 0
+          doctorProc.oversized = false
+          doctorProc.timedOut = false
           root.doctorLoaded = false
+          if (wasTimedOut) {
+            root.showStatus("phone doctor timed out", true)
+          }
         })
       }
     }
-    stdout: StdioCollector {
-      waitForEnd: true
-      onStreamFinished: {
-        doctorProc.collected = text
-        doctorProc.stdoutDone = true
-        doctorProc.maybeFinish()
+    stdout: SplitParser {
+      splitMarker: ""
+      onRead: function(chunk) {
+        if (doctorProc.oversized || doctorProc.timedOut) return
+        var next = Model.appendBoundedChunk(doctorProc.collected, doctorProc.collectedBytes, chunk, Model.MAX_RESPONSE_BYTES)
+        if (!next.ok) {
+          doctorProc.oversized = true
+          doctorProc.collected = ""
+          doctorProc.collectedBytes = 0
+          doctorProc.running = false
+          return
+        }
+        doctorProc.collected = next.text
+        doctorProc.collectedBytes = next.bytes
       }
     }
-    onExited: function() {
+    onExited: function(exitCode) {
       doctorProc.sawExit = true
-      doctorProc.procExited = true
-      doctorProc.maybeFinish()
-    }
-    function maybeFinish() {
-      if (!procExited || !stdoutDone) return
-      var parsed = Model.parseDoctorJson(collected)
-      collected = ""
+      var raw = doctorProc.collected
+      var wasOversized = doctorProc.oversized
+      var wasTimedOut = doctorProc.timedOut
+      doctorProc.collected = ""
+      doctorProc.collectedBytes = 0
+      doctorProc.oversized = false
+      doctorProc.timedOut = false
+      if (wasTimedOut) {
+        root.doctorLoaded = false
+        root.showStatus("phone doctor timed out", true)
+        return
+      }
+      if (wasOversized || exitCode !== 0) return
+      var parsed = Model.parseDoctorJson(raw)
       if (parsed.ok) {
         root.doctorLoaded = true
         if (parsed.version) root.cliVersion = parsed.version
@@ -331,52 +419,96 @@ Panel {
     id: snapshotProc
     property int runId: 0
     property bool sawExit: false
+    property string requestMode: "local"
     property string targetLabel: ""
     property string collected: ""
-    property bool stdoutDone: false
-    property bool procExited: false
-    property int lastExitCode: -1
+    property int collectedBytes: 0
+    property bool oversized: false
+    property bool timedOut: false
     onRunningChanged: {
       if (running) {
         runId = runId + 1
         sawExit = false
         collected = ""
-        stdoutDone = false
-        procExited = false
-        lastExitCode = -1
+        collectedBytes = 0
+        oversized = false
+        timedOut = false
       } else if (!sawExit) {
         var failedRun = runId
         Qt.callLater(function() {
           if (snapshotProc.runId !== failedRun || snapshotProc.sawExit || snapshotProc.running) return
+          var wasOversized = snapshotProc.oversized
+          var wasTimedOut = snapshotProc.timedOut
+          snapshotProc.collected = ""
+          snapshotProc.collectedBytes = 0
+          snapshotProc.oversized = false
+          snapshotProc.timedOut = false
+          if (wasTimedOut) {
+            root.showStatus("Snapshot timed out", true)
+            return
+          }
+          if (wasOversized) {
+            root.showStatus("Snapshot output exceeded size limit", true)
+            return
+          }
           root.showStatus("phone binary not found on PATH", true)
         })
       }
     }
-    stdout: StdioCollector {
-      waitForEnd: true
-      onStreamFinished: {
-        snapshotProc.collected = text
-        snapshotProc.stdoutDone = true
-        snapshotProc.maybeFinish()
+    stdout: SplitParser {
+      splitMarker: ""
+      onRead: function(chunk) {
+        if (snapshotProc.oversized || snapshotProc.timedOut) return
+        var next = Model.appendBoundedChunk(snapshotProc.collected, snapshotProc.collectedBytes, chunk, Model.MAX_SNAPSHOT_BYTES)
+        if (!next.ok) {
+          snapshotProc.oversized = true
+          snapshotProc.collected = ""
+          snapshotProc.collectedBytes = 0
+          snapshotProc.running = false
+          return
+        }
+        snapshotProc.collected = next.text
+        snapshotProc.collectedBytes = next.bytes
       }
     }
     onExited: function(exitCode) {
       snapshotProc.sawExit = true
-      snapshotProc.lastExitCode = exitCode
-      snapshotProc.procExited = true
-      snapshotProc.maybeFinish()
-    }
-    function maybeFinish() {
-      if (!procExited) return
-      if (lastExitCode === 0 && !stdoutDone) return
-      var raw = collected
-      collected = ""
+      var raw = snapshotProc.collected
+      var wasOversized = snapshotProc.oversized
+      var wasTimedOut = snapshotProc.timedOut
+      snapshotProc.collected = ""
+      snapshotProc.collectedBytes = 0
+      snapshotProc.oversized = false
+      snapshotProc.timedOut = false
+      if (wasTimedOut) {
+        root.showStatus("Snapshot timed out", true)
+        return
+      }
+      if (wasOversized) {
+        root.showStatus("Snapshot output exceeded size limit", true)
+        return
+      }
+      if (exitCode !== 0) {
+        root.showStatus("Snapshot failed for " + targetLabel + " (exit " + String(exitCode) + ")", true)
+        return
+      }
       var parsed = Model.parseSnapshotSummary(raw)
-      if (lastExitCode === 0 && parsed.ok) {
-        try {
-          snapshotFile.setText(raw)
-        } catch (e) {}
-        root.showStatus(parsed.summary + " -> " + root.displayPath(root.snapshotPath), false)
+      if (parsed.ok) {
+        if (root.snapshotPath !== "") {
+          snapshotFile.pendingSummary = parsed.summary
+          try {
+            snapshotFile.setText(Model.serializeSnapshotSummary(
+              parsed,
+              snapshotProc.requestMode,
+              new Date().toISOString()
+            ))
+          } catch (e) {
+            snapshotFile.pendingSummary = ""
+            root.showStatus("Failed to save snapshot summary", true)
+          }
+        } else {
+          root.showStatus(parsed.summary + " (in memory)", false)
+        }
       } else {
         root.showStatus(parsed.summary || ("Snapshot failed for " + targetLabel), true)
       }
@@ -387,23 +519,35 @@ Panel {
     id: actionProc
     property int runId: 0
     property bool sawExit: false
+    property bool timedOut: false
     property string pendingMessage: ""
     onRunningChanged: {
       if (running) {
         runId = runId + 1
         sawExit = false
+        timedOut = false
       } else if (!sawExit) {
         var failedRun = runId
         Qt.callLater(function() {
           if (actionProc.runId !== failedRun || actionProc.sawExit || actionProc.running) return
-          root.showStatus("phone binary not found on PATH", true)
+          var wasTimedOut = actionProc.timedOut
+          actionProc.timedOut = false
           actionProc.pendingMessage = ""
+          if (wasTimedOut) {
+            root.showStatus("Command timed out", true)
+            return
+          }
+          root.showStatus("phone binary not found on PATH", true)
         })
       }
     }
     onExited: function(exitCode) {
       actionProc.sawExit = true
-      if (exitCode === 0) {
+      var wasTimedOut = actionProc.timedOut
+      actionProc.timedOut = false
+      if (wasTimedOut) {
+        root.showStatus("Command timed out", true)
+      } else if (exitCode === 0) {
         root.showStatus(actionProc.pendingMessage || "Done", false)
       } else {
         root.showStatus("Command failed (exit " + String(exitCode) + ")", true)
@@ -442,6 +586,60 @@ Panel {
   }
 
   Timer {
+    id: devicesDeadlineTimer
+    interval: 15000
+    running: devicesProc.running
+    repeat: false
+    onTriggered: {
+      if (!devicesProc.running) return
+      devicesProc.timedOut = true
+      devicesProc.collected = ""
+      devicesProc.collectedBytes = 0
+      devicesProc.running = false
+    }
+  }
+
+  Timer {
+    id: doctorDeadlineTimer
+    interval: 15000
+    running: doctorProc.running
+    repeat: false
+    onTriggered: {
+      if (!doctorProc.running) return
+      doctorProc.timedOut = true
+      doctorProc.collected = ""
+      doctorProc.collectedBytes = 0
+      doctorProc.running = false
+    }
+  }
+
+  Timer {
+    id: snapshotDeadlineTimer
+    interval: 20000
+    running: snapshotProc.running
+    repeat: false
+    onTriggered: {
+      if (!snapshotProc.running) return
+      snapshotProc.timedOut = true
+      snapshotProc.collected = ""
+      snapshotProc.collectedBytes = 0
+      snapshotProc.running = false
+    }
+  }
+
+  Timer {
+    id: actionDeadlineTimer
+    interval: 20000
+    running: actionProc.running
+    repeat: false
+    onTriggered: {
+      if (!actionProc.running) return
+      actionProc.timedOut = true
+      actionProc.running = false
+    }
+  }
+
+  Timer {
     interval: root.pollIntervalMs
     running: root.opened && root.pollActive
     repeat: true
@@ -473,6 +671,17 @@ Panel {
     path: root.snapshotPath
     watchChanges: false
     printErrors: false
+    property string pendingSummary: ""
+    onSaved: {
+      if (pendingSummary !== "") {
+        root.showStatus(pendingSummary + " -> " + root.snapshotPath, false)
+        pendingSummary = ""
+      }
+    }
+    onSaveFailed: function(error) {
+      pendingSummary = ""
+      root.showStatus("Failed to save snapshot summary (" + String(error) + ")", true)
+    }
   }
 
   WidgetButton {
@@ -678,7 +887,7 @@ Panel {
               required property var modelData
               required property int index
               readonly property bool focused: root.cursorActive && root.selectedIndex === index
-              readonly property bool isLive: root.liveDeviceId !== "" && root.liveDeviceId === modelData.id
+              readonly property bool isLive: root.liveDeviceId !== "" && modelData.cached === false && modelData.id !== "" && root.liveDeviceId === modelData.id
 
               width: column.width
               implicitHeight: rowInner.implicitHeight + Style.space(12)
@@ -788,7 +997,7 @@ Panel {
                   spacing: Style.space(2)
 
                   PanelActionButton {
-                    visible: modelData.canAct
+                    visible: modelData.cached === false && modelData.canAct
                     iconText: isLive ? "󰓛" : "󰻏"
                     tooltipText: isLive ? "Stop phone live" : "Launch phone live (Enter)"
                     foreground: root.panelForeground
@@ -797,7 +1006,7 @@ Panel {
                   }
 
                   PanelActionButton {
-                    visible: modelData.canAct
+                    visible: modelData.cached === false && modelData.canAct
                     iconText: "󰙅"
                     tooltipText: "Capture UI snapshot (s)"
                     foreground: root.panelForeground
@@ -806,7 +1015,7 @@ Panel {
                   }
 
                   PanelActionButton {
-                    visible: modelData.canAct
+                    visible: modelData.cached === false && modelData.canAct
                     iconText: "󰄀"
                     tooltipText: "Save screenshot"
                     foreground: root.panelForeground
@@ -815,7 +1024,7 @@ Panel {
                   }
 
                   PanelActionButton {
-                    visible: modelData.canAct
+                    visible: modelData.cached === false && modelData.canAct
                     iconText: "󰋜"
                     tooltipText: "Press Home"
                     foreground: root.panelForeground

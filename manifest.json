@@ -2,7 +2,7 @@
   "schemaVersion": 1,
   "id": "io.github.lusor-ai.phone-cli",
   "name": "phone-cli",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "author": "Lusor",
   "license": "MIT",
   "description": "Developer bar widget for phone-cli: inspect local iOS and Android devices, run phone doctor, capture snapshots and screenshots, launch phone live, and toggle optional --cloud.",

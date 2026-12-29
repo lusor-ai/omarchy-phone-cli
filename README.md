@@ -10,7 +10,7 @@ Native Omarchy 4.5 / 4.6+ bar widget and keyboard-driven panel for [`phone-cli`]
 - **Inline `phone doctor` health strip**: Surfaces iOS, Android ADB, and optional Cloud transport readiness directly inside the panel.
 - **CLI power actions**:
   - **Live View (`phone live --open`)**: Launches `phone-cli`'s interactive browser Live View overlay and cleanly stops it on re-click.
-  - **Snapshot (`phone snapshot -i --json`)**: Captures interactive `{ ref, seq }` UI elements to `~/.cache/omarchy/phone-cli-snapshot.txt` and displays the ref count and sequence number inline.
+  - **Snapshot (`phone snapshot -i --json`)**: Captures interactive `{ ref, seq }` UI elements, writes only a minimized metadata summary (`mode`, `refCount`, `seq`, `capturedAt`, with zero raw screen text written to disk) to user-only `$XDG_RUNTIME_DIR/io.github.lusor-ai.phone-cli-snapshot.json` (or keeps it in memory when `XDG_RUNTIME_DIR` is unset), and reports status after the write succeeds.
   - **Screenshot (`phone screenshot`)**: Saves timestamped PNG screenshots to `~/Pictures/`.
   - **Home (`phone press home`)**: Sends the hardware Home key.
 - **Optional `--cloud` toggle**: Flip between `Local` and `--cloud` (`phone --cloud devices --json`) right in the header or press `c` when `LUSOR_API_KEY` is exported in your session environment.
@@ -38,7 +38,7 @@ omarchy plugin add https://github.com/lusor-ai/omarchy-phone-cli.git --enable
 - **Keyboard shortcuts inside the panel**:
   - `Up` / `Down` (or `k` / `j`): Select device
   - `Enter`: Launch or stop `phone live --open` for the selected device
-  - `s`: Run `phone snapshot -i --json` and save to `~/.cache/omarchy/phone-cli-snapshot.txt`
+  - `s`: Run `phone snapshot -i --json` and save a minimized summary (zero raw screen text) to user-only `$XDG_RUNTIME_DIR/io.github.lusor-ai.phone-cli-snapshot.json`
   - `c`: Toggle between `Local` and `--cloud` mode
   - `r`: Refresh devices and `phone doctor`
   - `Tab` / `Shift+Tab`: Switch to adjacent bar panels
